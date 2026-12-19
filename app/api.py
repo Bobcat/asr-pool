@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 
 from app.config import get_float, get_str
 from app.pool.service import AsrPoolService
-from app.util import _iso_utc, _safe_token
+from app.util import _iso_utc
 
 
 ROOT_PATH = get_str("api.root_path", "")
@@ -318,45 +318,7 @@ async def submit_asr_request(request: Request) -> JSONResponse:
             retryable=False,
         )
     audio = dict(raw_payload.get("audio") or {})
-    upload_root = (POOL._work_root / "_uploads").resolve()
-    upload_dir = (upload_root / _safe_token(request_id)).resolve()
-    try:
-        upload_dir.relative_to(upload_root)
-    except ValueError:
-        return _error(
-            400,
-            code="ASR_UPLOAD_PATH_INVALID",
-            message="Invalid upload path for request_id",
-            retryable=False,
-            details={"request_id": request_id},
-        )
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    dst = (
-        upload_dir
-        / f"input{_safe_suffix(filename=str(audio_filename or ''), audio_format=str(audio.get('format') or ''))}"
-    ).resolve()
-    try:
-        dst.relative_to(upload_root)
-    except ValueError:
-        return _error(
-            400,
-            code="ASR_UPLOAD_PATH_INVALID",
-            message="Invalid upload target path",
-            retryable=False,
-            details={"request_id": request_id},
-        )
-    bytes_written = int(len(audio_bytes))
-    audio_write_started_mono = time.monotonic()
-    dst.write_bytes(audio_bytes)
-    ingest_timings["pool_ingest_audio_write_s"] = round(
-        max(0.0, float(time.monotonic() - audio_write_started_mono)),
-        6,
-    )
-    if bytes_written <= 0:
-        try:
-            dst.unlink(missing_ok=True)
-        except Exception:
-            pass
+    if not audio_bytes:
         return _error(
             400,
             code="ASR_EMPTY_INPUT",
@@ -364,7 +326,8 @@ async def submit_asr_request(request: Request) -> JSONResponse:
             retryable=False,
             details={"request_id": request_id},
         )
-    audio["local_path"] = str(dst)
+    # A stable name participates in validation and retry matching before admission.
+    audio["local_path"] = "input" + _safe_suffix(filename=audio_filename, audio_format=audio.get("format"))
     audio.pop("blob_ref", None)
     audio.pop("inline_base64", None)
     raw_payload["audio"] = audio
@@ -374,7 +337,7 @@ async def submit_asr_request(request: Request) -> JSONResponse:
         "ingest_timings": dict(ingest_timings),
     }
 
-    status_code, body = await POOL.submit(raw_payload)
+    status_code, body = await POOL.submit(raw_payload, audio_bytes=audio_bytes)
     return JSONResponse(status_code=int(status_code), content=body)
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 from datetime import datetime
@@ -13,7 +14,7 @@ from app.config import get_bool, get_float, get_int, get_str
 from app.pool.completions import PoolCompletionFeed
 from app.pool.records import PoolRecord, PoolRecordStore
 from app.pool.scheduler import PoolScheduler
-from app.util import _iso_utc, _parse_utc_unix, _safe_token
+from app.util import _iso_utc, _parse_utc_unix
 
 try:
     from app.whisperx.client import _AsrPoolWarmRunnerClient
@@ -118,6 +119,8 @@ class AsrPoolService:
             records_ttl_s=records_ttl_s,
             records_prune_interval_s=records_prune_interval_s,
         )
+        self._files = self._record_store.files
+        self._executions: set[asyncio.Task] = set()
         self._lock = asyncio.Lock()
         self._cond = asyncio.Condition(self._lock)
         self._tasks: list[asyncio.Task[None]] = []
@@ -133,6 +136,8 @@ class AsrPoolService:
         async with self._lock:
             if self._tasks:
                 return
+            self._files.start()
+            self._tasks.append(asyncio.create_task(self._cleanup_loop(), name="asr-pool-cleanup"))
             self._completion_feed.reset()
             self._stopping = False
             for idx in range(self._runner_slots):
@@ -170,6 +175,13 @@ class AsrPoolService:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if self._executions:
+            await asyncio.gather(*self._executions, return_exceptions=True)
+        for rec in list(self._record_store.values()):
+            self._scheduler.remove(rec.request_id, rec.queue_key)
+            self._record_store.evict(rec.request_id)
+        self._files.close()
+        self._completion_feed.reset()
         shutdown_tasks = [
             asyncio.to_thread(client.shutdown, reason="pool_shutdown", force_kill=True)
             for client in list(self._warm_clients)
@@ -177,6 +189,12 @@ class AsrPoolService:
         if shutdown_tasks:
             await asyncio.gather(*shutdown_tasks, return_exceptions=True)
         self._emit_event("pool_stopped")
+
+    async def _cleanup_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self._record_store.stats()["prune_interval_s"])
+            async with self._lock:
+                self._files.retry()
 
     async def _prewarm_runners(self) -> None:
         async def _run_one(slot_idx: int, client: Any) -> None:
@@ -304,7 +322,7 @@ class AsrPoolService:
         except Exception as e:
             raise RuntimeError(f"slot={slot_idx}: {type(e).__name__}: {e}") from e
 
-    async def submit(self, raw_payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    async def submit(self, raw_payload: dict[str, Any], *, audio_bytes: bytes) -> tuple[int, dict[str, Any]]:
         raw_payload = dict(raw_payload or {})
         pool_internal = dict(raw_payload.pop("_pool_internal", {}) or {})
         submit_enqueue_started_mono = time.monotonic()
@@ -325,7 +343,8 @@ class AsrPoolService:
             }
 
         request_id = prepared["request_id"]
-        payload_hash = _json_hash(prepared)
+        payload_hash = hashlib.sha256(_json_hash(prepared).encode()).hexdigest()
+        payload_hash += hashlib.sha256(audio_bytes).hexdigest()
         priority = prepared["priority"]
         queue_key = self._scheduler.queue_key_for(priority=priority)
         consumer_id = self._consumer_id_from_request(prepared)
@@ -377,6 +396,15 @@ class AsrPoolService:
                     },
                 }
 
+            if self._stopping:
+                return 503, {"code": "ASR_STOPPING", "message": "Pool is stopping", "retryable": True}
+            write_started = time.monotonic()
+            try:
+                src = self._files.create(filename=prepared["audio"]["local_path"], data=audio_bytes)
+            except OSError:
+                return 503, {"code": "ASR_UPLOAD_WRITE_FAILED", "message": "Cannot store audio", "retryable": True}
+            prepared["audio"]["local_path"] = str(src)
+            ingest_timings["pool_ingest_audio_write_s"] = round(time.monotonic() - write_started, 6)
             submitted_mono = time.monotonic()
             ingest_timings["pool_ingest_submit_enqueue_s"] = round(
                 max(0.0, float(submitted_mono - submit_enqueue_started_mono)),
@@ -385,6 +413,7 @@ class AsrPoolService:
             rec = PoolRecord(
                 request_id=request_id,
                 payload_hash=payload_hash,
+                workspace=src.parent.parent,
                 request=prepared,
                 priority=priority,
                 queue_key=queue_key,
@@ -786,6 +815,8 @@ class AsrPoolService:
             stage=stage,
             retryable=retryable,
         )
+        if rec.workspace is not None:
+            self._files.remove(rec.workspace / "audio" if state == "completed" else rec.workspace)
         self._augment_terminal_timings_unlocked(rec)
         self._append_completion_event_unlocked(rec)
 
@@ -869,7 +900,7 @@ class AsrPoolService:
             except asyncio.TimeoutError:
                 pass
 
-    async def _dequeue_next_request_id(self, slot_idx: int) -> tuple[str, dict[str, Any], int]:
+    async def _dequeue_next_request_id(self, slot_idx: int) -> tuple[str, dict[str, Any], int, Path]:
         async with self._cond:
             while True:
                 if self._stopping:
@@ -901,13 +932,14 @@ class AsrPoolService:
                         queue_wait_s=(round(float(queue_wait_s), 3) if queue_wait_s is not None else None),
                         queue_depth=self._queue_depth_snapshot_unlocked(),
                     )
-                    return rid, request, timeout_s
+                    assert rec.workspace is not None
+                    return rid, request, timeout_s, rec.workspace
                 await self._cond.wait()
 
     async def _runner_loop(self, slot_idx: int) -> None:
         while True:
-            rid, request, timeout_s = await self._dequeue_next_request_id(slot_idx)
-            progress_path = (self._work_root / str(rid) / f"slot_{slot_idx}" / "_progress.json").resolve()
+            rid, request, timeout_s, workspace = await self._dequeue_next_request_id(slot_idx)
+            progress_path = workspace / f"slot_{slot_idx}" / "_progress.json"
             try:
                 progress_path.parent.mkdir(parents=True, exist_ok=True)
                 progress_path.unlink(missing_ok=True)
@@ -923,16 +955,13 @@ class AsrPoolService:
                 ),
                 name=f"asr-pool-stage-{slot_idx}-{rid}",
             )
+            # Cancelling to_thread does not stop the reader. Keep ownership until it exits.
+            response = None
+            execution = asyncio.create_task(self._execute_owned(request, slot_idx, progress_path))
+            self._executions.add(execution)
+            execution.add_done_callback(self._executions.discard)
             try:
-                response = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        self._execute_request,
-                        request=request,
-                        slot_idx=slot_idx,
-                        progress_path=progress_path,
-                    ),
-                    timeout=float(timeout_s),
-                )
+                response = await asyncio.wait_for(asyncio.shield(execution), timeout=float(timeout_s))
             except asyncio.TimeoutError:
                 response = build_error_response(
                     request=request,
@@ -1009,10 +1038,24 @@ class AsrPoolService:
                 )
                 self._maybe_prune_records_unlocked(reason="request_finished", force=False)
 
-    def _execute_request(self, *, request: dict[str, Any], slot_idx: int, progress_path: Path | None = None) -> dict[str, Any]:
+            # A timed-out runner still owns its slot until the blocking call returns.
+            if not execution.done():
+                await asyncio.gather(asyncio.shield(execution), return_exceptions=True)
+
+    async def _execute_owned(self, request: dict[str, Any], slot_idx: int, progress_path: Path) -> dict[str, Any]:
+        workspace = progress_path.parent.parent
+        self._files.busy.add(workspace)
+        try:
+            return await asyncio.to_thread(
+                self._execute_request, request=request, slot_idx=slot_idx, progress_path=progress_path,
+            )
+        finally:
+            self._files.busy.discard(workspace)
+            self._files.retry()
+
+    def _execute_request(self, *, request: dict[str, Any], slot_idx: int, progress_path: Path) -> dict[str, Any]:
         request = dict(request or {})
-        request_id = str(request.get("request_id") or f"req_{int(time.time())}")
-        job_root = (self._work_root / request_id / f"slot_{slot_idx}").resolve()
+        job_root = progress_path.parent
         out_dir = (job_root / "whisperx").resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
         job = SimpleNamespace(
