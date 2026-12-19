@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 
 from app.config import get_float, get_str
 from app.pool.service import AsrPoolService
+from app.pool.workspaces import PoolWorkspaces
 from app.util import _iso_utc
 
 
@@ -347,6 +348,24 @@ async def get_asr_request(request_id: str) -> JSONResponse:
     return JSONResponse(status_code=int(status_code), content=body)
 
 
+class _SrtDownload(FileResponse):
+    def __init__(self, path: Path, files: PoolWorkspaces, workspace: Path):
+        super().__init__(path, media_type="application/x-subrip", filename=path.name)
+        self.files = files
+        self.workspace = workspace
+
+    async def __call__(self, scope, receive, send):
+        # FileResponse opens the path asynchronously. Protect concurrent and range downloads.
+        with self.files.downloading(self.workspace) as available:
+            if not available or not Path(self.path).is_file():
+                response = _error(
+                    404, code="ASR_ARTIFACT_NOT_FOUND", message="SRT artifact is unavailable", retryable=False,
+                )
+                await response(scope, receive, send)
+                return
+            await super().__call__(scope, receive, send)
+
+
 @app.get("/asr/v1/requests/{request_id}/artifacts/srt")
 async def get_asr_request_srt(request_id: str):
     status_code, body = await POOL.get_request(request_id)
@@ -374,13 +393,12 @@ async def get_asr_request_srt(request_id: str):
             details={"request_id": str(request_id)},
         )
     srt_path = Path(srt_path_str).resolve()
-    try:
-        srt_path.relative_to(POOL._work_root)
-    except ValueError:
+    rec = POOL._record_store.get(str(request_id).strip())
+    if not rec or not rec.workspace or not srt_path.is_relative_to(rec.workspace) or srt_path.suffix != ".srt":
         return _error(
             400,
             code="ASR_ARTIFACT_PATH_INVALID",
-            message="SRT artifact path is outside pool work_root",
+            message="Invalid SRT artifact path for this request",
             retryable=False,
             details={"request_id": str(request_id)},
         )
@@ -392,11 +410,7 @@ async def get_asr_request_srt(request_id: str):
             retryable=False,
             details={"request_id": str(request_id)},
         )
-    return FileResponse(
-        path=str(srt_path),
-        media_type="application/x-subrip",
-        filename=srt_path.name,
-    )
+    return _SrtDownload(srt_path, POOL._files, rec.workspace)
 
 
 @app.post("/asr/v1/requests/{request_id}/cancel")
@@ -488,7 +502,7 @@ async def stream_asr_completions(
                     last_feed_id = str(feed_id)
 
                 emitted_completion = False
-                for row in (body.get("events") or []):
+                for row in (body.pop("events", []) or []):
                     if not isinstance(row, dict):
                         continue
                     if await request.is_disconnected():
@@ -500,6 +514,7 @@ async def stream_asr_completions(
                         event_id=(str(seq) if seq > 0 else None),
                     )
                     emitted_completion = True
+                    del row
                 since_local = int(next_seq)
 
                 if emitted_completion:

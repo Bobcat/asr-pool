@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -11,7 +11,7 @@ class PoolCompletionFeed:
         self._iso_utc = iso_utc_fn
         self.feed_id = uuid4().hex
         self._seq_next = 1
-        self._events: deque[dict[str, Any]] = deque()
+        self._events: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
     def reset(self) -> None:
         self._events.clear()
@@ -39,16 +39,20 @@ class PoolCompletionFeed:
 
     def append_record(self, rec: Any) -> None:
         event = self._event_for_record(rec)
-        self._events.append(event)
+        self._events[rec.request_id] = event
+        self._events.move_to_end(rec.request_id)
         while len(self._events) > int(self._max_events):
-            self._events.popleft()
+            self._events.popitem(last=False)
+
+    def discard(self, request_id: str) -> None:
+        self._events.pop(request_id, None)
 
     def collect(self, *, consumer_id: str, since_seq: int, limit: int) -> tuple[list[dict[str, Any]], int]:
         cid = str(consumer_id or "").strip()
         safe_since = max(0, int(since_seq))
         safe_limit = max(1, min(1000, int(limit)))
         rows_window: deque[dict[str, Any]] = deque()
-        for row in reversed(self._events):
+        for row in reversed(self._events.values()):
             seq = max(0, int(row.get("seq") or 0))
             if seq <= safe_since:
                 break
