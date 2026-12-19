@@ -51,8 +51,10 @@ or on their runner. The retention clock starts when a request finishes.
 
 Sweep every 30 seconds even when idle. Expiry can lag by one sweep under normal
 operation. Eviction must also remove replayable response data. Keep sequence
-numbers monotonic across gaps. A new process starts a new feed. An in-flight
-download may finish from its open handle after the file disappears.
+numbers monotonic across gaps. A new process starts a new feed. Once a record
+expires, reject new downloads. Active downloads keep their workspace until
+the last response finishes or disconnects. Shutdown keeps the spool lock
+during this cleanup.
 
 - Omni Translate and OmniChat live consume JSON text or segments.
 - OmniScripta live consumes inline `result.srt_text` from the completion stream.

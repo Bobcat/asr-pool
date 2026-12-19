@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import time
 from datetime import datetime
 from pathlib import Path
@@ -194,9 +195,12 @@ class AsrPoolService:
     async def _cleanup_loop(self) -> None:
         while True:
             await asyncio.sleep(self._record_store.stats()["prune_interval_s"])
-            async with self._lock:
-                self._files.retry()
-                self._maybe_prune_records_unlocked(reason="periodic", force=True)
+            try:
+                async with self._lock:
+                    self._maybe_prune_records_unlocked(reason="periodic", force=True)
+                    self._files.retry()
+            except Exception as exc:
+                logging.warning("ASR retention sweep failed (%s)", type(exc).__name__)
 
     async def _prewarm_runners(self) -> None:
         async def _run_one(slot_idx: int, client: Any) -> None:

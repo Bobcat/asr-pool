@@ -135,3 +135,91 @@ class ResultRetentionTests(unittest.IsolatedAsyncioTestCase):
         second.finished_mono -= 1200
         self.store.prune(reason="test")
         self.assertEqual(await self.events(), [])
+
+    async def test_eviction_before_response_start_returns_404_without_spool_path(self):
+        from app import api
+        rec = await self.complete("one")
+        with patch.object(api, "POOL", self.pool):
+            response = await api.get_asr_request_srt("one")
+        self.store.evict("one")
+        messages = []
+
+        async def send(message):
+            messages.append(message)
+
+        await response({"type": "http", "method": "GET", "headers": []}, None, send)
+        self.assertEqual(messages[0]["status"], 404)
+        self.assertEqual(json.loads(messages[1]["body"])["code"], "ASR_ARTIFACT_NOT_FOUND")
+        self.assertNotIn(str(rec.workspace), str(messages))
+
+    async def test_stop_during_partial_download_releases_spool_after_response(self):
+        from app import api
+        from app.pool.workspaces import PoolWorkspaces
+        rec = await self.complete("one")
+        with patch.object(api, "POOL", self.pool):
+            response = await api.get_asr_request_srt("one")
+        other = PoolWorkspaces(self.pool._files.root.parent)
+        self.addCleanup(other.close)
+        messages = []
+
+        async def send(message):
+            messages.append(message)
+            if message["type"] == "http.response.start":
+                await self.pool.stop()
+                self.assertTrue(rec.workspace.exists())
+                with self.assertRaises(BlockingIOError):
+                    await self.pool.start()
+                with self.assertRaises(BlockingIOError):
+                    other.start()
+
+        await response({"type": "http", "method": "GET", "headers": [(b"range", b"bytes=0-3")]}, None, send)
+        self.assertEqual(messages[0]["status"], 206)
+        self.assertEqual(messages[1]["body"], b"test")
+        self.assertFalse(list(self.pool._files.root.iterdir()))
+        other.start()
+
+    async def test_disconnect_releases_evicted_workspace_and_refuses_late_join(self):
+        from app import api
+        rec = await self.complete("one")
+        with patch.object(api, "POOL", self.pool):
+            response = await api.get_asr_request_srt("one")
+        scope = {"type": "http", "method": "GET", "headers": []}
+        late = []
+
+        async def late_send(message):
+            late.append(message)
+
+        async def disconnect(message):
+            self.store.evict("one")
+            await response(scope, None, late_send)
+            raise asyncio.CancelledError()
+
+        with self.assertRaises(asyncio.CancelledError):
+            await response(scope, None, disconnect)
+        self.assertEqual(late[0]["status"], 404)
+        self.assertFalse(rec.workspace.exists())
+
+    async def test_next_idle_sweep_runs_after_an_exception(self):
+        rec = await self.complete("one")
+        rec.finished_mono = time.monotonic() - 901
+        prune = self.store.prune
+        calls = []
+
+        def fail_once(*, reason):
+            calls.append(reason)
+            if len(calls) == 1:
+                raise RuntimeError("sensitive exception details")
+            return prune(reason=reason)
+
+        with patch.object(self.store, "prune", side_effect=fail_once), self.assertLogs(level="WARNING") as logs:
+            async with asyncio.timeout(4):
+                while self.store.get("one") is not None:
+                    await asyncio.sleep(0.02)
+        self.assertEqual(calls, ["periodic", "periodic"])
+        self.assertNotIn("sensitive exception details", str(logs.output))
+
+    async def test_repeated_event_id_keeps_new_sequence_order(self):
+        first = await self.complete("first")
+        await self.complete("second")
+        self.pool._completion_feed.append_record(first)
+        self.assertEqual([e["seq"] for e in await self.events(2)], [3])

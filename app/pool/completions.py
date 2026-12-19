@@ -40,6 +40,7 @@ class PoolCompletionFeed:
     def append_record(self, rec: Any) -> None:
         event = self._event_for_record(rec)
         self._events[rec.request_id] = event
+        self._events.move_to_end(rec.request_id)
         while len(self._events) > int(self._max_events):
             self._events.popitem(last=False)
 

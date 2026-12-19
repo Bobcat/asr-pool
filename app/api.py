@@ -356,7 +356,13 @@ class _SrtDownload(FileResponse):
 
     async def __call__(self, scope, receive, send):
         # FileResponse opens the path asynchronously. Protect concurrent and range downloads.
-        with self.files.downloading(self.workspace):
+        with self.files.downloading(self.workspace) as available:
+            if not available or not Path(self.path).is_file():
+                response = _error(
+                    404, code="ASR_ARTIFACT_NOT_FOUND", message="SRT artifact is unavailable", retryable=False,
+                )
+                await response(scope, receive, send)
+                return
             await super().__call__(scope, receive, send)
 
 
