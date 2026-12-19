@@ -118,6 +118,7 @@ class AsrPoolService:
             records_max=records_max,
             records_ttl_s=records_ttl_s,
             records_prune_interval_s=records_prune_interval_s,
+            on_evict=self._completion_feed.discard,
         )
         self._files = self._record_store.files
         self._executions: set[asyncio.Task] = set()
@@ -195,6 +196,7 @@ class AsrPoolService:
             await asyncio.sleep(self._record_store.stats()["prune_interval_s"])
             async with self._lock:
                 self._files.retry()
+                self._maybe_prune_records_unlocked(reason="periodic", force=True)
 
     async def _prewarm_runners(self) -> None:
         async def _run_one(slot_idx: int, client: Any) -> None:
@@ -429,6 +431,7 @@ class AsrPoolService:
             )
             self._record_store.set(rec)
             self._scheduler.enqueue(rec)
+            self._maybe_prune_records_unlocked(reason="admission")
             queue_position = self._scheduler.queue_position(rec)
             self._emit_event(
                 "submit_accepted",
@@ -567,6 +570,32 @@ class AsrPoolService:
             wait_timeout_s=0.0,
         )
 
+    @staticmethod
+    def _terminal_status(rec: PoolRecord) -> dict[str, Any]:
+        # A worker can recover a missed SSE event without copying a transcript into polling.
+        if rec.state == "failed" and rec.error:
+            return {"error": {"code": rec.error.get("code"), "retryable": rec.retryable}}
+        if rec.state != "completed" or not rec.response:
+            return {}
+        outputs = rec.request.get("outputs") or {}
+        if not outputs.get("srt") or any(outputs.get(key) for key in ("srt_inline", "text", "segments")):
+            return {}
+        runtime = rec.response.get("runtime") or {}
+        options = rec.response.get("effective_options") or {}
+        prompt = str(options.get("initial_prompt") or "")
+        return {"response": {
+            "ok": True,
+            "timings": dict(rec.timings or {}),
+            "runtime": {key: runtime[key] for key in (
+                "backend", "model", "device", "runner_kind", "runner_reused",
+            ) if key in runtime},
+            "effective_options": {
+                "align_enabled": bool(options.get("align_enabled", True)),
+                "initial_prompt_chars": len(prompt),
+                "initial_prompt_words": len(prompt.split()),
+            },
+        }}
+
     async def pending_status(
         self,
         *,
@@ -614,6 +643,7 @@ class AsrPoolService:
                         "submitted_at_utc": rec.submitted_at_utc,
                         "started_at_utc": rec.started_at_utc,
                         "finished_at_utc": rec.finished_at_utc,
+                        **self._terminal_status(rec),
                         "queue_position": self._to_lifecycle(rec).get("queue_position"),
                         "timings": dict(rec.timings or {}),
                     }
@@ -938,109 +968,112 @@ class AsrPoolService:
 
     async def _runner_loop(self, slot_idx: int) -> None:
         while True:
-            rid, request, timeout_s, workspace = await self._dequeue_next_request_id(slot_idx)
-            progress_path = workspace / f"slot_{slot_idx}" / "_progress.json"
+            await self._run_one(slot_idx)
+
+    async def _run_one(self, slot_idx: int) -> None:
+        rid, request, timeout_s, workspace = await self._dequeue_next_request_id(slot_idx)
+        progress_path = workspace / f"slot_{slot_idx}" / "_progress.json"
+        try:
+            progress_path.parent.mkdir(parents=True, exist_ok=True)
+            progress_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+        stage_stop = asyncio.Event()
+        stage_task = asyncio.create_task(
+            self._poll_stage_updates(
+                request_id=str(rid),
+                progress_path=progress_path,
+                stop_event=stage_stop,
+            ),
+            name=f"asr-pool-stage-{slot_idx}-{rid}",
+        )
+        # Cancelling to_thread does not stop the reader. Keep ownership until it exits.
+        response = None
+        execution = asyncio.create_task(self._execute_owned(request, slot_idx, progress_path))
+        self._executions.add(execution)
+        execution.add_done_callback(self._executions.discard)
+        try:
+            response = await asyncio.wait_for(asyncio.shield(execution), timeout=float(timeout_s))
+        except asyncio.TimeoutError:
+            response = build_error_response(
+                request=request,
+                code="ASR_REQUEST_TIMEOUT",
+                message=f"ASR request exceeded timeout ({timeout_s}s)",
+                retryable=True,
+                details={"timeout_s": int(timeout_s)},
+            )
+        except Exception as e:
+            response = build_error_response(
+                request=request,
+                code="ASR_RUNTIME_FAILURE",
+                message=f"ASR runtime failure: {type(e).__name__}: {e}",
+                retryable=True,
+                details={"exc_type": type(e).__name__},
+            )
+        finally:
+            t_stage_poller_join = time.monotonic()
+            stage_stop.set()
             try:
-                progress_path.parent.mkdir(parents=True, exist_ok=True)
-                progress_path.unlink(missing_ok=True)
+                await stage_task
             except Exception:
                 pass
+            if isinstance(response, dict):
+                response_timings = dict(response.get("timings") or {})
+                response_timings["pool_stage_poller_join_s"] = round(
+                    max(0.0, float(time.monotonic() - t_stage_poller_join)),
+                    6,
+                )
+                response["timings"] = response_timings
 
-            stage_stop = asyncio.Event()
-            stage_task = asyncio.create_task(
-                self._poll_stage_updates(
-                    request_id=str(rid),
-                    progress_path=progress_path,
-                    stop_event=stage_stop,
-                ),
-                name=f"asr-pool-stage-{slot_idx}-{rid}",
+        ok = bool(response.get("ok", False))
+        async with self._lock:
+            rec2 = self._record_store.get(rid)
+            if rec2 is None:
+                return
+            if rec2.state == "cancel_requested":
+                self._mark_record_terminal_unlocked(
+                    rec2,
+                    state="cancelled",
+                    stage="cancelled",
+                    retryable=None,
+                )
+            else:
+                err_obj = dict(response.get("error") or {}) if not ok else None
+                retryable = bool((err_obj or {}).get("retryable", False)) if not ok else None
+                self._mark_record_terminal_unlocked(
+                    rec2,
+                    state=("completed" if ok else "failed"),
+                    stage=("completed" if ok else "failed"),
+                    response=dict(response),
+                    error=err_obj,
+                    retryable=retryable,
+                )
+            runtime_meta = dict((rec2.response or {}).get("runtime") or {})
+            err = dict(rec2.error or {})
+            exec_s = None
+            if rec2.started_mono is not None and rec2.finished_mono is not None:
+                exec_s = max(0.0, float(rec2.finished_mono) - float(rec2.started_mono))
+            self._emit_event(
+                "request_finished",
+                request_id=rec2.request_id,
+                priority=rec2.priority,
+                slot_idx=int(slot_idx),
+                state=str(rec2.state),
+                ok=bool(ok),
+                retryable=(None if rec2.retryable is None else bool(rec2.retryable)),
+                execution_s=(round(float(exec_s), 3) if exec_s is not None else None),
+                error_code=(str(err.get("code")) if err else None),
+                error_message=(str(err.get("message")) if err else None),
+                runner_kind=(str(runtime_meta.get("runner_kind")) if runtime_meta else None),
+                runner_reused=(runtime_meta.get("runner_reused") if runtime_meta else None),
+                transport=(str(runtime_meta.get("transport")) if runtime_meta else None),
             )
-            # Cancelling to_thread does not stop the reader. Keep ownership until it exits.
-            response = None
-            execution = asyncio.create_task(self._execute_owned(request, slot_idx, progress_path))
-            self._executions.add(execution)
-            execution.add_done_callback(self._executions.discard)
-            try:
-                response = await asyncio.wait_for(asyncio.shield(execution), timeout=float(timeout_s))
-            except asyncio.TimeoutError:
-                response = build_error_response(
-                    request=request,
-                    code="ASR_REQUEST_TIMEOUT",
-                    message=f"ASR request exceeded timeout ({timeout_s}s)",
-                    retryable=True,
-                    details={"timeout_s": int(timeout_s)},
-                )
-            except Exception as e:
-                response = build_error_response(
-                    request=request,
-                    code="ASR_RUNTIME_FAILURE",
-                    message=f"ASR runtime failure: {type(e).__name__}: {e}",
-                    retryable=True,
-                    details={"exc_type": type(e).__name__},
-                )
-            finally:
-                t_stage_poller_join = time.monotonic()
-                stage_stop.set()
-                try:
-                    await stage_task
-                except Exception:
-                    pass
-                if isinstance(response, dict):
-                    response_timings = dict(response.get("timings") or {})
-                    response_timings["pool_stage_poller_join_s"] = round(
-                        max(0.0, float(time.monotonic() - t_stage_poller_join)),
-                        6,
-                    )
-                    response["timings"] = response_timings
+            self._maybe_prune_records_unlocked(reason="request_finished", force=False)
 
-            ok = bool(response.get("ok", False))
-            async with self._lock:
-                rec2 = self._record_store.get(rid)
-                if rec2 is None:
-                    continue
-                if rec2.state == "cancel_requested":
-                    self._mark_record_terminal_unlocked(
-                        rec2,
-                        state="cancelled",
-                        stage="cancelled",
-                        retryable=None,
-                    )
-                else:
-                    err_obj = dict(response.get("error") or {}) if not ok else None
-                    retryable = bool((err_obj or {}).get("retryable", False)) if not ok else None
-                    self._mark_record_terminal_unlocked(
-                        rec2,
-                        state=("completed" if ok else "failed"),
-                        stage=("completed" if ok else "failed"),
-                        response=dict(response),
-                        error=err_obj,
-                        retryable=retryable,
-                    )
-                runtime_meta = dict((rec2.response or {}).get("runtime") or {})
-                err = dict(rec2.error or {})
-                exec_s = None
-                if rec2.started_mono is not None and rec2.finished_mono is not None:
-                    exec_s = max(0.0, float(rec2.finished_mono) - float(rec2.started_mono))
-                self._emit_event(
-                    "request_finished",
-                    request_id=rec2.request_id,
-                    priority=rec2.priority,
-                    slot_idx=int(slot_idx),
-                    state=str(rec2.state),
-                    ok=bool(ok),
-                    retryable=(None if rec2.retryable is None else bool(rec2.retryable)),
-                    execution_s=(round(float(exec_s), 3) if exec_s is not None else None),
-                    error_code=(str(err.get("code")) if err else None),
-                    error_message=(str(err.get("message")) if err else None),
-                    runner_kind=(str(runtime_meta.get("runner_kind")) if runtime_meta else None),
-                    runner_reused=(runtime_meta.get("runner_reused") if runtime_meta else None),
-                    transport=(str(runtime_meta.get("transport")) if runtime_meta else None),
-                )
-                self._maybe_prune_records_unlocked(reason="request_finished", force=False)
-
-            # A timed-out runner still owns its slot until the blocking call returns.
-            if not execution.done():
-                await asyncio.gather(asyncio.shield(execution), return_exceptions=True)
+        # A timed-out runner still owns its slot until the blocking call returns.
+        if not execution.done():
+            await asyncio.gather(asyncio.shield(execution), return_exceptions=True)
 
     async def _execute_owned(self, request: dict[str, Any], slot_idx: int, progress_path: Path) -> dict[str, Any]:
         workspace = progress_path.parent.parent

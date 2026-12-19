@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app.pool.workspaces import PoolWorkspaces
 from app.util import _iso_utc, _parse_utc_unix
@@ -59,8 +59,10 @@ class PoolRecordStore:
         records_max: int,
         records_ttl_s: dict[str, int],
         records_prune_interval_s: int,
+        on_evict: Callable[[str], None] | None = None,
     ) -> None:
         self.files = PoolWorkspaces(work_root)
+        self._on_evict = on_evict
         self.records: dict[str, PoolRecord] = {}
         self._records_max = int(records_max)
         self._records_ttl_s = dict(records_ttl_s)
@@ -127,11 +129,14 @@ class PoolRecordStore:
 
     def evict(self, rid: str) -> None:
         rec = self.records.pop(rid)
+        if self._on_evict is not None:
+            self._on_evict(rid)
         if rec.workspace is not None:
             self.files.remove(rec.workspace)
 
     def prune(self, *, reason: str) -> dict[str, Any] | None:
         now_unix = time.time()
+        now_mono = time.monotonic()
         pruned_ttl = 0
         pruned_overflow = 0
 
@@ -143,10 +148,14 @@ class PoolRecordStore:
             ttl_s = int(self._records_ttl_s.get(state, 0))
             if ttl_s <= 0:
                 continue
-            ref_unix = _parse_utc_unix(rec.finished_at_utc) or _parse_utc_unix(rec.submitted_at_utc)
-            if ref_unix is None:
-                continue
-            if (now_unix - ref_unix) >= float(ttl_s):
+            if rec.finished_mono is not None:
+                age = now_mono - rec.finished_mono
+            else:
+                ref_unix = _parse_utc_unix(rec.finished_at_utc) or _parse_utc_unix(rec.submitted_at_utc)
+                if ref_unix is None:
+                    continue
+                age = now_unix - ref_unix
+            if age >= ttl_s:
                 removable_by_ttl.append(str(rid))
         for rid in removable_by_ttl:
             self.evict(rid)
@@ -159,8 +168,10 @@ class PoolRecordStore:
                 state = str(rec.state or "").strip().lower()
                 if state not in {"completed", "failed", "cancelled"}:
                     continue
-                ref_unix = _parse_utc_unix(rec.finished_at_utc) or _parse_utc_unix(rec.submitted_at_utc) or now_unix
-                terminal_rows.append((float(ref_unix), str(rid)))
+                finished = rec.finished_mono
+                if finished is None:
+                    finished = now_mono + (_parse_utc_unix(rec.finished_at_utc) or now_unix) - now_unix
+                terminal_rows.append((finished, str(rid)))
             terminal_rows.sort(key=lambda row: row[0])
             for _ref, rid in terminal_rows[:overflow]:
                 self.evict(rid)
@@ -185,7 +196,8 @@ class PoolRecordStore:
 
     def maybe_prune(self, *, reason: str, force: bool = False) -> dict[str, Any] | None:
         now_mono = time.monotonic()
-        if not force and (now_mono - float(self._last_records_prune_mono)) < float(self._records_prune_interval_s):
+        elapsed = now_mono - self._last_records_prune_mono
+        if not force and len(self.records) <= self._records_max and elapsed < self._records_prune_interval_s:
             return None
         self._last_records_prune_mono = float(now_mono)
         return self.prune(reason=str(reason or "periodic"))

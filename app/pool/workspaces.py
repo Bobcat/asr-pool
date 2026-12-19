@@ -5,6 +5,8 @@ import logging
 import os
 import re
 import shutil
+from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,6 +19,7 @@ class PoolWorkspaces:
         self._fd: int | None = None
         self.busy: set[Path] = set()
         self._retry: set[Path] = set()
+        self._downloads: Counter[Path] = Counter()
 
     def start(self) -> None:
         self.root.mkdir(mode=0o700, exist_ok=True)
@@ -55,11 +58,23 @@ class PoolWorkspaces:
             self.remove(job)
             raise
 
+    @contextmanager
+    def downloading(self, job: Path):
+        self._downloads[job] += 1
+        try:
+            yield
+        finally:
+            self._downloads[job] -= 1
+            if not self._downloads[job]:
+                del self._downloads[job]
+                if job in self._retry:
+                    self.remove(job)
+
     def remove(self, path: Path) -> None:
         job = path.parent if path.name == "audio" else path
         if self._fd is None or job.parent != self.root or not re.fullmatch(r"[0-9a-f]{32}", job.name):
             raise ValueError("Invalid ASR cleanup destination")
-        if job in self.busy:
+        if job in self.busy or self._downloads[job]:
             self._retry.add(path)
             return
         try:
