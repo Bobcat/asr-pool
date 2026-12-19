@@ -55,10 +55,10 @@ class SchedulerTests(unittest.TestCase):
         for rec in records.values():
             scheduler.enqueue(rec)
 
-        self.assertEqual(scheduler.dequeue_next(records=records), "normal-1")
+        self.assertEqual(scheduler.dequeue_next(records=records, slots_busy=0), "normal-1")
         records["normal-1"].state = "running"
 
-        self.assertIsNone(scheduler.dequeue_next(records=records))
+        self.assertIsNone(scheduler.dequeue_next(records=records, slots_busy=1))
 
     def test_interactive_can_use_reserved_slot(self) -> None:
         scheduler = _scheduler(runner_slots=2, interactive_reserved_slots=1)
@@ -68,13 +68,13 @@ class SchedulerTests(unittest.TestCase):
         }
         for rec in records.values():
             scheduler.enqueue(rec)
-        self.assertEqual(scheduler.dequeue_next(records=records), "normal-1")
+        self.assertEqual(scheduler.dequeue_next(records=records, slots_busy=0), "normal-1")
         records["normal-1"].state = "running"
 
         records["interactive-1"] = _record("interactive-1", priority="interactive", fairness_key="session-1")
         scheduler.enqueue(records["interactive-1"])
 
-        self.assertEqual(scheduler.dequeue_next(records=records), "interactive-1")
+        self.assertEqual(scheduler.dequeue_next(records=records, slots_busy=1), "interactive-1")
 
     def test_interactive_sessions_round_robin_by_fairness_key(self) -> None:
         scheduler = _scheduler()
@@ -86,11 +86,11 @@ class SchedulerTests(unittest.TestCase):
         for rec in records.values():
             scheduler.enqueue(rec)
 
-        self.assertEqual(scheduler.dequeue_next(records=records), "interactive-1")
+        self.assertEqual(scheduler.dequeue_next(records=records, slots_busy=0), "interactive-1")
         records["interactive-1"].state = "running"
-        self.assertEqual(scheduler.dequeue_next(records=records), "interactive-3")
+        self.assertEqual(scheduler.dequeue_next(records=records, slots_busy=1), "interactive-3")
         records["interactive-3"].state = "running"
-        self.assertEqual(scheduler.dequeue_next(records=records), "interactive-2")
+        self.assertEqual(scheduler.dequeue_next(records=records, slots_busy=2), "interactive-2")
 
     def test_interactive_burst_limit_allows_noninteractive_turn(self) -> None:
         scheduler = _scheduler(runner_slots=4, interactive_reserved_slots=0, interactive_burst_max=1)
@@ -102,9 +102,9 @@ class SchedulerTests(unittest.TestCase):
         for rec in records.values():
             scheduler.enqueue(rec)
 
-        self.assertEqual(scheduler.dequeue_next(records=records), "interactive-1")
+        self.assertEqual(scheduler.dequeue_next(records=records, slots_busy=0), "interactive-1")
         records["interactive-1"].state = "running"
-        self.assertEqual(scheduler.dequeue_next(records=records), "normal-1")
+        self.assertEqual(scheduler.dequeue_next(records=records, slots_busy=1), "normal-1")
 
 
 if __name__ == "__main__":

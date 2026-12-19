@@ -14,6 +14,8 @@ class PoolCompletionFeed:
         self._events: deque[dict[str, Any]] = deque()
 
     def reset(self) -> None:
+        self._events.clear()
+        self._seq_next = 1
         self.feed_id = uuid4().hex
 
     def _event_for_record(self, rec: Any) -> dict[str, Any]:
