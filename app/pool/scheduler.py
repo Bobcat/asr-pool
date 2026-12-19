@@ -49,22 +49,6 @@ class PoolScheduler:
             "normal": int(self.priority_depth("normal")),
         }
 
-    def _running_count(self, records: dict[str, Any]) -> int:
-        return int(
-            sum(
-                1
-                for rec in records.values()
-                if str(getattr(rec, "state", "")) in {"running", "cancel_requested"}
-            )
-        )
-
-    def _noninteractive_can_dequeue(self, records: dict[str, Any]) -> bool:
-        reserved = int(self._interactive_reserved_slots)
-        if reserved <= 0:
-            return True
-        slots_available = max(0, int(self._runner_slots) - self._running_count(records))
-        return int(slots_available) > reserved
-
     def queue_position(self, rec: Any) -> int | None:
         if str(rec.state) != "queued":
             return None
@@ -170,7 +154,7 @@ class PoolScheduler:
             return
         self._interactive_burst_count = 0
 
-    def dequeue_next(self, *, records: dict[str, Any]) -> str | None:
+    def dequeue_next(self, *, records: dict[str, Any], slots_busy: int) -> str | None:
         for key in self._dequeue_order():
             if key == "interactive":
                 rid = self._dequeue_interactive_request_id(records)
@@ -178,7 +162,7 @@ class PoolScheduler:
                     self._note_dequeue_key(key)
                     return rid
                 continue
-            if key == "normal" and not self._noninteractive_can_dequeue(records):
+            if key == "normal" and self._runner_slots - slots_busy <= self._interactive_reserved_slots:
                 continue
             queue = self.queues[key]
             while queue:

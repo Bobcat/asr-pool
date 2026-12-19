@@ -5,10 +5,11 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app.pool.service import AsrPoolService
 from app.pool.workspaces import PoolWorkspaces
+from app.whisperx.client import _AsrPoolWarmRunnerClient
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -136,14 +137,83 @@ class InputCleanupTests(unittest.IsolatedAsyncioTestCase):
             else:
                 await self.wait_for(lambda: rec.state == "failed")
                 self.assertEqual(rec.error["code"], "ASR_REQUEST_TIMEOUT")
+                # A timed-out record can expire before its reader lets go of the slot.
+                self.pool._record_store.evict(rec.request_id)
+                status = await self.pool.pool_status()
+                self.assertEqual(status["slots_busy"], 1)
+                self.assertEqual(status["slots_by_priority"]["normal"], 1)
+                self.assertEqual((await self.pool.ops_metrics_v1())["summary"]["slots_busy"], 1)
+                self.pool._scheduler._runner_slots = 2
+                self.pool._scheduler._interactive_reserved_slots = 1
+                queued = await self.submit()
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.pool._dequeue_next_request_id(1), timeout=0.05)
+                self.assertEqual(queued.state, "queued")
+                await self.pool.cancel(queued.request_id)
             self.assertTrue(Path(rec.request["audio"]["local_path"]).exists())
         finally:
             release.set()
         await self.wait_for(lambda: not rec.workspace.exists())
         self.assertEqual(rec.state, "cancelled" if cancel else "failed")
+        self.assertEqual((await self.pool.pool_status())["slots_busy"], 0)
 
     async def test_timeout_does_not_unlink_under_reader(self):
         await self.check_late_reader(cancel=False)
 
     async def test_running_cancellation_waits_for_reader(self):
         await self.check_late_reader(cancel=True)
+
+    async def test_shutdown_evicts_queued_and_finished_jobs_before_reader_returns(self):
+        release = threading.Event()
+        started = threading.Event()
+
+        def execute(**_):
+            started.set()
+            release.wait(5)
+            return {"ok": True}
+
+        active = await self.submit()
+        self.run_slot(execute)
+        await self.wait_for(started.is_set)
+        self.req["request_id"] = "queued"
+        queued = await self.submit()
+        self.req["request_id"] = "finished"
+        finished = await self.submit()
+        self.pool._scheduler.remove(finished.request_id, finished.queue_key)
+        async with self.pool._lock:
+            self.pool._mark_record_terminal_unlocked(finished, state="completed", response={"ok": True})
+        stop = asyncio.create_task(self.pool.stop())
+        try:
+            await self.wait_for(lambda: not queued.workspace.exists() and not finished.workspace.exists())
+            self.assertTrue(Path(active.request["audio"]["local_path"]).exists())
+            self.assertFalse(stop.done())
+            self.assertEqual((await self.pool.submit(self.req, audio_bytes=b"one"))[0], 503)
+        finally:
+            release.set()
+            await stop
+        self.assertFalse(list(self.pool._files.root.iterdir()))
+
+    async def test_stop_wakes_the_thread_holding_the_runner_lock(self):
+        client = _AsrPoolWarmRunnerClient()
+        self.pool._warm_clients = [client]
+        child = Mock(pid=123)
+        child.poll.return_value = None
+        client._proc = child
+        started = threading.Event()
+
+        def execute(*, progress_path, **_):
+            with client._lock:
+                started.set()
+                return client._wait_for_response_locked(
+                    proc=child, response_path=progress_path.parent / "response.json",
+                    timeout_s=10, poll_s=5, timeout_reason="test",
+                )
+
+        await self.submit()
+        self.run_slot(execute)
+        await self.wait_for(started.is_set)
+        with patch("app.whisperx.client._log"):
+            await asyncio.wait_for(self.pool.stop(), timeout=2)
+        child.kill.assert_called_once()
+        child.wait.assert_called_once()
+        self.assertFalse(list(self.pool._files.root.iterdir()))

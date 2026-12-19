@@ -51,6 +51,7 @@ def _log(msg: str) -> None:
 class _AsrPoolWarmRunnerClient:
   def __init__(self) -> None:
     self._lock = threading.RLock()
+    self._stop_requested = threading.Event()
     self._proc: subprocess.Popen[str] | None = None
     self._cfg_fingerprint: str | None = None
     self._last_used_t = 0.0
@@ -144,6 +145,8 @@ class _AsrPoolWarmRunnerClient:
     )
 
   def _ensure_runner_locked(self) -> None:
+    if self._stop_requested.is_set():
+      raise PersistentRunnerClientError("Pool is stopping")
     cfg = dict(_load_server_config() or {})
     fp = _fingerprint_cfg(cfg)
     if self._proc is not None and self._proc.poll() is None and self._cfg_fingerprint == fp:
@@ -201,9 +204,14 @@ class _AsrPoolWarmRunnerClient:
       except Exception:
         pass
 
+  def request_stop(self) -> None:
+    # The thread waiting for the runner owns the lock and can stop its own child.
+    self._stop_requested.set()
+
   def shutdown(self, *, reason: str = "manual", force_kill: bool = False) -> None:
     with self._lock:
       self._shutdown_locked(reason=reason, force_kill=force_kill)
+      self._stop_requested.clear()
 
   def transcribe(self, *, job: Any, request: dict[str, Any], progress_path: Path | None = None) -> dict[str, Any]:
     request_timeout_s = max(1.0, get_float("warm_runner.request_timeout_s", 120.0, min_value=0.0))
@@ -287,6 +295,9 @@ class _AsrPoolWarmRunnerClient:
     deadline = wait_started_mono + max(0.1, float(timeout_s))
     response_timing_path = response_path.parent / f"{response_path.name}.timings.json"
     while time.monotonic() < deadline:
+      if self._stop_requested.is_set():
+        self._shutdown_locked(reason="pool_shutdown", force_kill=True)
+        raise PersistentRunnerClientError("Pool is stopping")
       if response_path.exists():
         response_mtime_s: float | None = None
         response_seen_wall_s = time.time()
@@ -335,7 +346,7 @@ class _AsrPoolWarmRunnerClient:
         code = proc.returncode
         self._shutdown_locked(reason="runner_exited")
         raise PersistentRunnerClientError(f"Persistent runner exited unexpectedly (code={code})")
-      time.sleep(max(0.02, float(poll_s)))
+      self._stop_requested.wait(max(0.02, float(poll_s)))
 
     self._shutdown_locked(reason=timeout_reason)
     raise PersistentRunnerClientError(f"Persistent runner timed out after {float(timeout_s):.1f}s")
