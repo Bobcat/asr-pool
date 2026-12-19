@@ -31,7 +31,9 @@ subtitle generation. A timeout ends the client wait but cannot stop a blocking
 reader. Keep its slot and files until that call returns. Retry failed deletions
 on the cleanup timer. A persistent storage error needs operator intervention.
 
-Drain running calls before releasing the lock on shutdown. On startup, remove
+On shutdown, stop admission and signal the runner threads to stop their own
+child processes. Release queued inputs and retained results before waiting
+for active readers. Hold the spool lock until they finish. On startup, remove
 the previous process's job directories from this spool. Records and cursors
 are volatile. Leave legacy uploads, old result directories and unrelated
 files alone. Historical cleanup requires a separate inventory and approval.

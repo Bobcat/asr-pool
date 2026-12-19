@@ -17,7 +17,7 @@ class PoolWorkspaces:
     def __init__(self, work_root: Path) -> None:
         self.root = work_root / ".asr-jobs-v1"
         self._fd: int | None = None
-        self.busy: set[Path] = set()
+        self.busy: dict[Path, str] = {}  # Dispatched workspaces and their slot priorities.
         self._retry: set[Path] = set()
         self._downloads: Counter[Path] = Counter()
         self._closing = False

@@ -170,20 +170,24 @@ class AsrPoolService:
     async def stop(self) -> None:
         async with self._lock:
             self._stopping = True
+            for client in self._warm_clients:
+                client.request_stop()
             self._cond.notify_all()
             tasks = list(self._tasks)
+            executions = list(self._executions)
             self._tasks.clear()
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        if self._executions:
-            await asyncio.gather(*self._executions, return_exceptions=True)
+        # Only readers still holding a workspace defer its removal.
         for rec in list(self._record_store.values()):
             self._scheduler.remove(rec.request_id, rec.queue_key)
             self._record_store.evict(rec.request_id)
-        self._files.close()
         self._completion_feed.reset()
+        if executions:
+            await asyncio.gather(*executions, return_exceptions=True)
+        self._files.close()
         shutdown_tasks = [
             asyncio.to_thread(client.shutdown, reason="pool_shutdown", force_kill=True)
             for client in list(self._warm_clients)
@@ -667,12 +671,9 @@ class AsrPoolService:
                 "interactive": 0,
                 "normal": 0,
             }
-            for rec in self._record_store.values():
-                if rec.state not in {"running", "cancel_requested"}:
-                    continue
-                key = "interactive" if str(rec.priority) == "interactive" else "normal"
-                running_by_priority[key] = int(running_by_priority[key] + 1)
-            running = int(sum(running_by_priority.values()))
+            for priority in self._files.busy.values():
+                running_by_priority[priority] += 1
+            running = len(self._files.busy)
             return {
                 "service": "asr-runtime-pool",
                 "version": "1.0.0",
@@ -714,7 +715,7 @@ class AsrPoolService:
         async with self._lock:
             queued_interactive = self._priority_depth("interactive")
             queued_normal = self._priority_depth("normal")
-            running = sum(1 for rec in self._record_store.values() if rec.state in {"running", "cancel_requested"})
+            running = len(self._files.busy)
             slots_total = int(self._runner_slots)
             slots_busy = int(running)
             slots_available = int(max(0, slots_total - slots_busy))
@@ -939,7 +940,9 @@ class AsrPoolService:
             while True:
                 if self._stopping:
                     raise asyncio.CancelledError()
-                rid = self._scheduler.dequeue_next(records=self._record_store.records)
+                rid = self._scheduler.dequeue_next(
+                    records=self._record_store.records, slots_busy=len(self._files.busy),
+                )
                 if rid:
                     rec = self._record_store.get(rid)
                     if rec is None:
@@ -967,6 +970,7 @@ class AsrPoolService:
                         queue_depth=self._queue_depth_snapshot_unlocked(),
                     )
                     assert rec.workspace is not None
+                    self._files.busy[rec.workspace] = rec.priority
                     return rid, request, timeout_s, rec.workspace
                 await self._cond.wait()
 
@@ -1081,13 +1085,12 @@ class AsrPoolService:
 
     async def _execute_owned(self, request: dict[str, Any], slot_idx: int, progress_path: Path) -> dict[str, Any]:
         workspace = progress_path.parent.parent
-        self._files.busy.add(workspace)
         try:
             return await asyncio.to_thread(
                 self._execute_request, request=request, slot_idx=slot_idx, progress_path=progress_path,
             )
         finally:
-            self._files.busy.discard(workspace)
+            del self._files.busy[workspace]
             self._files.retry()
 
     def _execute_request(self, *, request: dict[str, Any], slot_idx: int, progress_path: Path) -> dict[str, Any]:
